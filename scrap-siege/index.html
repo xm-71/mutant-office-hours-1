@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
+    <meta name="theme-color" content="#1b1612" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <title>Scrap Siege</title>
+    <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Black+Ops+One&family=Share+Tech+Mono&display=swap" />
+    <link rel="stylesheet" href="./src/style.css" />
+  </head>
+  <body>
+    <div id="app"></div>
+
+    <div id="hud" hidden>
+      <div id="vignette"></div>
+      <div class="hud-top">
+        <div id="vitals">
+          <div class="bar hp"><div id="hp-fill"></div><span id="hp-text">100</span></div>
+          <div class="bar dash"><div id="dash-fill"></div></div>
+        </div>
+        <div id="wave-info">
+          <div id="wave-label">WAVE 1</div>
+          <div id="hostiles">0 hostiles</div>
+          <div id="boss" hidden>
+            <div id="boss-name">BEHEMOTH</div>
+            <div class="bar boss"><div id="boss-fill"></div></div>
+          </div>
+        </div>
+        <div id="loadout">
+          <div id="scrap">⚙ 0</div>
+          <div id="weapon-name">Rust Pistol <span id="weapon-level">Lv1</span></div>
+          <div id="ammo"><span id="ammo-count">12</span><span id="ammo-mag">/ 12</span></div>
+          <div class="bar reload" id="reload-bar" hidden><div id="reload-fill"></div></div>
+        </div>
+      </div>
+      <div id="crosshair"><i></i><i></i><i></i><i></i></div>
+      <div id="hitmarker"></div>
+      <div id="banner" hidden><div id="banner-title"></div><div id="banner-sub"></div></div>
+      <div id="damage-layer"></div>
+      <div id="fps" hidden></div>
+
+      <div id="touch-controls" class="touch-only">
+        <div id="stick-base" hidden><div id="stick-knob"></div></div>
+        <button id="btn-pause" type="button" aria-label="Pause">II</button>
+        <button id="btn-swap" type="button">SWAP</button>
+        <button id="btn-reload" type="button">RELOAD</button>
+        <button id="btn-dash" type="button">DASH</button>
+        <button id="btn-fire" type="button">FIRE</button>
+      </div>
+    </div>
+
+    <section id="screen-loading" class="screen"><p class="loading">Loading…</p></section>
+
+    <section id="screen-title" class="screen" hidden>
+      <div class="panel title-panel">
+        <h1>Scrap<br />Siege</h1>
+        <p class="tagline">Hold the scrapyard. Every wave is worse than the last.</p>
+        <p id="best" class="best"></p>
+        <button id="btn-start" class="primary" type="button">Start run</button>
+        <ul class="controls desktop-only">
+          <li><kbd>WASD</kbd> move · <kbd>Mouse</kbd> aim · <kbd>Click</kbd> fire</li>
+          <li><kbd>Shift</kbd>/<kbd>Space</kbd> dash · <kbd>R</kbd> reload · <kbd>Q</kbd>/<kbd>Wheel</kbd> swap</li>
+          <li><kbd>Esc</kbd> pause</li>
+        </ul>
+        <ul class="controls touch-only">
+          <li>Left thumb: move · Right thumb: aim</li>
+          <li>Hold FIRE (drag it to aim) · DASH dodges attacks</li>
+        </ul>
+      </div>
+    </section>
+
+    <section id="screen-pause" class="screen" hidden>
+      <div class="panel">
+        <h2>Paused</h2>
+        <button id="btn-resume" class="primary" type="button">Resume</button>
+        <button id="btn-quit" type="button">Abandon run</button>
+      </div>
+    </section>
+
+    <section id="screen-perks" class="screen" hidden>
+      <div class="panel wide">
+        <h2 id="perks-title">Choose a perk</h2>
+        <p class="sub" id="perks-sub">Free pick for surviving the wave.</p>
+        <div id="perk-cards" class="cards three"></div>
+      </div>
+    </section>
+
+    <section id="screen-shop" class="screen" hidden>
+      <div class="panel wide shop">
+        <header class="shop-head">
+          <div>
+            <h2 id="shop-title">Wave 1 cleared</h2>
+            <p class="sub" id="shop-sub"></p>
+          </div>
+          <div class="shop-scrap" id="shop-scrap">⚙ 0</div>
+        </header>
+        <h3>Your guns</h3>
+        <div id="shop-arsenal" class="cards two"></div>
+        <h3>Black market</h3>
+        <div id="shop-weapons" class="cards three"></div>
+        <h3>Supplies</h3>
+        <div id="shop-supplies" class="cards two"></div>
+        <button id="btn-next-wave" class="primary" type="button">Next wave</button>
+      </div>
+    </section>
+
+    <section id="screen-over" class="screen" hidden>
+      <div class="panel">
+        <h2 class="dead">You fell</h2>
+        <p class="sub" id="over-summary"></p>
+        <dl id="over-stats" class="stats"></dl>
+        <p class="sub" id="over-perks"></p>
+        <button id="btn-again" class="primary" type="button">New run</button>
+        <button id="btn-same" type="button">Retry this arena</button>
+      </div>
+    </section>
+
+    <script type="module" src="./src/main.ts"></script>
+  </body>
+</html>
