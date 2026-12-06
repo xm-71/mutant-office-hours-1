@@ -4,6 +4,9 @@ const $ = <T extends HTMLElement = HTMLElement>(id: string) => {
   return el as T;
 };
 
+/** Which big moment a comic sound-effect word marks; sets its size and colour. */
+export type WordKind = 'kill' | 'head' | 'boom' | 'slam' | 'boss';
+
 export type ScreenName = 'loading' | 'title' | 'pause' | 'perks' | 'shop' | 'over' | null;
 
 export interface CardSpec {
@@ -126,12 +129,25 @@ export class Hud {
   }
 
   damageNumber(x: number, y: number, amount: number, crit: boolean): void {
-    if (this.dmgLayer.childElementCount > 24) this.dmgLayer.firstElementChild?.remove();
+    if (this.dmgLayer.querySelectorAll('.dmg').length > 24) this.dmgLayer.querySelector('.dmg')?.remove();
     const el = document.createElement('div');
     el.className = crit ? 'dmg crit' : 'dmg';
     el.textContent = String(Math.round(amount));
     el.style.left = `${x + ((this.dmgCount++ % 5) - 2) * 6}px`;
     el.style.top = `${y}px`;
+    el.addEventListener('animationend', () => el.remove());
+    this.dmgLayer.append(el);
+  }
+
+  /** A comic sound-effect word (POW!, KA-BOOM!) that pops at a screen point and fades. */
+  comicWord(x: number, y: number, text: string, kind: WordKind): void {
+    while (this.dmgLayer.querySelectorAll('.word').length >= 4) this.dmgLayer.querySelector('.word')?.remove();
+    const el = document.createElement('div');
+    el.className = `word ${kind}`;
+    el.textContent = text;
+    el.style.left = `${Math.max(60, Math.min(window.innerWidth - 60, x))}px`;
+    el.style.top = `${Math.max(50, Math.min(window.innerHeight - 50, y))}px`;
+    el.style.setProperty('--rot', `${(Math.random() - 0.5) * 24}deg`);
     el.addEventListener('animationend', () => el.remove());
     this.dmgLayer.append(el);
   }

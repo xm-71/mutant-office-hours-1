@@ -1,4 +1,7 @@
 import * as THREE from 'three';
+import { mergeVertices } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { INK, inkMaterial, starShape, staticMaterials, type Baked } from './toon';
+import { gearModel, puffModel } from './toonModels';
 
 interface Particle {
   x: number; y: number; z: number;
@@ -23,10 +26,15 @@ export interface Pickup {
 }
 
 interface Blast {
-  mesh: THREE.Mesh;
+  burst: THREE.Group;
+  puffs: THREE.Group;
   life: number;
   radius: number;
 }
+
+const BLAST_LIFE = 0.55;
+let gear: Baked | null = null;
+let puff: Baked | null = null;
 
 interface Ring {
   mesh: THREE.Mesh;
@@ -43,7 +51,9 @@ export class Effects {
   private particles: Particle[] = [];
   private tracers: Tracer[] = [];
   private particleMesh: THREE.InstancedMesh;
+  private particleInk: THREE.InstancedMesh;
   private pickupMesh: THREE.InstancedMesh;
+  private pickupInk: THREE.InstancedMesh;
   private tracerGeo: THREE.BufferGeometry;
   private tracerLines: THREE.LineSegments;
   private blasts: Blast[] = [];
@@ -53,48 +63,67 @@ export class Effects {
   private v = new THREE.Vector3();
   private s = new THREE.Vector3();
 
-  constructor(scene: THREE.Scene, private readonly maxParticles: number) {
-    this.particleMesh = new THREE.InstancedMesh(
-      new THREE.BoxGeometry(1, 1, 1),
-      new THREE.MeshBasicMaterial({ color: '#ffffff' }),
-      maxParticles,
-    );
-    this.particleMesh.count = 0;
-    this.particleMesh.frustumCulled = false;
-    scene.add(this.particleMesh);
+  constructor(scene: THREE.Scene, private readonly maxParticles: number, private camera: THREE.Camera) {
+    // Chunky flat-coloured bits with an ink rim.
+    // Shared smooth normals so the ink rim has no gaps at the facet edges.
+    const ico = new THREE.IcosahedronGeometry(0.6, 0);
+    ico.deleteAttribute('normal');
+    ico.deleteAttribute('uv');
+    const chunk = mergeVertices(ico);
+    chunk.computeVertexNormals();
+    chunk.setAttribute('aInk', new THREE.BufferAttribute(new Float32Array(chunk.getAttribute('position').count).fill(0.22), 1));
+    this.particleMesh = new THREE.InstancedMesh(chunk, new THREE.MeshBasicMaterial({ color: '#ffffff' }), maxParticles);
+    this.particleInk = new THREE.InstancedMesh(chunk, inkMaterial(), maxParticles);
+    this.particleInk.instanceMatrix = this.particleMesh.instanceMatrix;
 
-    this.pickupMesh = new THREE.InstancedMesh(
-      new THREE.OctahedronGeometry(0.16),
-      new THREE.MeshStandardMaterial({ color: '#f2c14e', emissive: '#a86a00', emissiveIntensity: 0.9, metalness: 0.6, roughness: 0.3 }),
-      MAX_PICKUPS,
-    );
-    this.pickupMesh.count = 0;
-    this.pickupMesh.frustumCulled = false;
-    scene.add(this.pickupMesh);
+    gear ??= gearModel();
+    const mats = staticMaterials();
+    this.pickupMesh = new THREE.InstancedMesh(gear.fill, mats.fill, MAX_PICKUPS);
+    this.pickupInk = new THREE.InstancedMesh(gear.ink, mats.ink, MAX_PICKUPS);
+    this.pickupInk.instanceMatrix = this.pickupMesh.instanceMatrix;
+    for (const m of [this.particleMesh, this.particleInk, this.pickupMesh, this.pickupInk]) {
+      m.count = 0;
+      m.frustumCulled = false;
+      scene.add(m);
+    }
 
     this.tracerGeo = new THREE.BufferGeometry();
     this.tracerGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(MAX_TRACERS * 6), 3));
     this.tracerGeo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(MAX_TRACERS * 6), 3));
     this.tracerLines = new THREE.LineSegments(
       this.tracerGeo,
-      new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.9, fog: false }),
+      new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.95, fog: false, toneMapped: false }),
     );
     this.tracerLines.frustumCulled = false;
     scene.add(this.tracerLines);
 
-    for (let i = 0; i < 8; i++) {
-      const mesh = new THREE.Mesh(
-        new THREE.IcosahedronGeometry(1, 2),
-        new THREE.MeshBasicMaterial({ color: '#ffb347', transparent: true, depthWrite: false, fog: false }),
-      );
-      mesh.visible = false;
-      scene.add(mesh);
-      this.blasts.push({ mesh, life: 0, radius: 1 });
+    // Comic explosions: a jagged yellow/orange star with an ink rim, plus a ring of smoke puffs.
+    puff ??= puffModel();
+    const star = new THREE.ShapeGeometry(starShape(14, 1.2, 2.3, 0.5));
+    const flat = (color: string) => new THREE.MeshBasicMaterial({ color, fog: false, toneMapped: false, side: THREE.DoubleSide });
+    for (let i = 0; i < 6; i++) {
+      const burst = new THREE.Group();
+      const ink = new THREE.Mesh(star, flat(INK));
+      ink.scale.setScalar(1.1);
+      ink.position.z = -0.03;
+      const outer = new THREE.Mesh(star, flat('#ffd23f'));
+      const inner = new THREE.Mesh(star, flat('#ff5a1f'));
+      inner.scale.setScalar(0.55);
+      inner.position.z = 0.03;
+      burst.add(ink, outer, inner);
+      burst.visible = false;
+      const puffs = new THREE.Group();
+      const pf = new THREE.Mesh(puff.fill, mats.fill);
+      const pk = new THREE.Mesh(puff.ink, mats.ink);
+      puffs.add(pf, pk);
+      puffs.visible = false;
+      scene.add(burst, puffs);
+      this.blasts.push({ burst, puffs, life: 0, radius: 1 });
     }
     for (let i = 0; i < 4; i++) {
       const mesh = new THREE.Mesh(
-        new THREE.RingGeometry(0.92, 1, 48).rotateX(-Math.PI / 2),
-        new THREE.MeshBasicMaterial({ color: '#ff3b1f', transparent: true, opacity: 0.8, depthWrite: false, side: THREE.DoubleSide }),
+        new THREE.RingGeometry(0.88, 1, 48).rotateX(-Math.PI / 2),
+        new THREE.MeshBasicMaterial({ color: '#e63946', transparent: true, opacity: 0.8, depthWrite: false, side: THREE.DoubleSide }),
       );
       mesh.visible = false;
       mesh.position.y = 0.05;
@@ -122,19 +151,24 @@ export class Effects {
     }
   }
 
-  tracer(a: THREE.Vector3, b: THREE.Vector3, color: THREE.ColorRepresentation = '#ffe2a0', life = 0.06): void {
+  tracer(a: THREE.Vector3, b: THREE.Vector3, color: THREE.ColorRepresentation = '#fff36a', life = 0.06): void {
     if (this.tracers.length >= MAX_TRACERS) this.tracers.shift();
     this.tracers.push({ ax: a.x, ay: a.y, az: a.z, bx: b.x, by: b.y, bz: b.z, life, color: new THREE.Color(color) });
   }
 
   explosion(x: number, y: number, z: number, radius: number): void {
     const blast = this.blasts.find((b) => b.life <= 0) ?? this.blasts[0];
-    blast.life = 0.35;
+    blast.life = BLAST_LIFE;
     blast.radius = radius;
-    blast.mesh.position.set(x, y, z);
-    blast.mesh.visible = true;
-    this.burst(x, y, z, '#ff9a3c', 26, 11, 0.2);
-    this.burst(x, y, z, '#3b3430', 16, 6, 0.3);
+    blast.burst.position.set(x, y + radius * 0.25, z);
+    blast.burst.rotation.z = Math.random() * Math.PI;
+    blast.burst.visible = true;
+    blast.puffs.position.set(x, 0.3, z);
+    blast.puffs.rotation.y = Math.random() * Math.PI * 2;
+    blast.puffs.visible = true;
+    this.burst(x, y, z, '#ffd23f', 18, 11, 0.2);
+    this.burst(x, y, z, '#ff5a1f', 10, 9, 0.2);
+    this.burst(x, y, z, '#5a4a5a', 10, 6, 0.26);
   }
 
   dropScrap(x: number, z: number, total: number): void {
@@ -189,11 +223,12 @@ export class Effects {
     }
     ps.forEach((p, i) => {
       const s = p.size * Math.min(1, (p.life / p.maxLife) * 1.5);
-      this.m.compose(this.v.set(p.x, p.y, p.z), this.q.identity(), this.s.set(s, s, s));
+      this.q.setFromAxisAngle(this.v.set(0.6, 0.8, 0), p.life * 9 + i);
+      this.m.compose(this.v.set(p.x, p.y, p.z), this.q, this.s.set(s, s, s));
       this.particleMesh.setMatrixAt(i, this.m);
       this.particleMesh.setColorAt(i, p.color);
     });
-    this.particleMesh.count = ps.length;
+    this.particleMesh.count = this.particleInk.count = ps.length;
     this.particleMesh.instanceMatrix.needsUpdate = true;
     if (this.particleMesh.instanceColor) this.particleMesh.instanceColor.needsUpdate = true;
 
@@ -211,14 +246,20 @@ export class Effects {
     col.needsUpdate = true;
     this.tracerGeo.setDrawRange(0, this.tracers.length * 2);
 
-    // Blasts
+    // Blasts: the star pops in and shrinks away, puffs swell then deflate.
     for (const b of this.blasts) {
       if (b.life <= 0) continue;
       b.life -= dt;
-      const t = 1 - Math.max(0, b.life) / 0.35;
-      b.mesh.scale.setScalar(b.radius * (0.3 + 0.7 * Math.sqrt(t)));
-      (b.mesh.material as THREE.MeshBasicMaterial).opacity = 0.85 * (1 - t);
-      if (b.life <= 0) b.mesh.visible = false;
+      const t = 1 - Math.max(0, b.life) / BLAST_LIFE;
+      const pop = t < 0.15 ? t / 0.15 : 1 - (t - 0.15) / 0.85;
+      const bs = b.radius * 0.42 * Math.max(0.01, pop) * (t < 0.15 ? 1.2 : 1);
+      b.burst.scale.set(bs, bs, bs);
+      b.burst.quaternion.copy(this.camera.quaternion);
+      b.burst.rotateZ(t * 0.8);
+      const ps = b.radius * 0.5 * Math.max(0.01, Math.sin(Math.min(1, t * 1.15) * Math.PI)) * (0.6 + t * 0.6);
+      b.puffs.scale.set(ps, ps * 0.8, ps);
+      b.puffs.position.y = 0.3 + t * b.radius * 0.3;
+      if (b.life <= 0) b.burst.visible = b.puffs.visible = false;
     }
 
     // Scrap pickups
@@ -247,10 +288,10 @@ export class Effects {
     const now = performance.now() / 1000;
     pk.forEach((p, i) => {
       this.q.setFromAxisAngle(this.v.set(0, 1, 0), now * 3 + i);
-      this.m.compose(this.v.set(p.x, p.y + Math.sin(now * 4 + i) * 0.08, p.z), this.q, this.s.set(1, 1, 1));
+      this.m.compose(this.v.set(p.x, p.y + Math.sin(now * 4 + i) * 0.08, p.z), this.q, this.s.set(1.1, 1.1, 1.1));
       this.pickupMesh.setMatrixAt(i, this.m);
     });
-    this.pickupMesh.count = pk.length;
+    this.pickupMesh.count = this.pickupInk.count = pk.length;
     this.pickupMesh.instanceMatrix.needsUpdate = true;
     return collected;
   }
@@ -261,7 +302,7 @@ export class Effects {
     this.pickups.length = 0;
     for (const b of this.blasts) {
       b.life = 0;
-      b.mesh.visible = false;
+      b.burst.visible = b.puffs.visible = false;
     }
     for (let i = 0; i < this.rings.length; i++) this.ring(i, 0, 0, 1, -1);
   }

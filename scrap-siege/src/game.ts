@@ -7,7 +7,6 @@ import { ENEMIES, type EnemyKind } from './enemyDefs';
 import { pushCircleOutOfBox, rayBox, type Vec3 } from './geometry';
 import { Hud, renderCards, type CardSpec } from './hud';
 import { Input } from './input';
-import { gunModel } from './models';
 import { FlowField } from './navgrid';
 import { computeStats, perkById, rollPerkChoices, stackCount } from './perks';
 import { EYE_HEIGHT, Player } from './player';
@@ -20,7 +19,12 @@ import {
   weaponDamage, weaponInterval, weaponMag, weaponReload, type WeaponId, type WeaponState,
 } from './weapons';
 import { World, type Quality } from './world';
-import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
+import { INK, inkedMesh, starShape } from './toon';
+import { gunWithArms, heroModel } from './toonModels';
+import type { WordKind } from './hud';
 
 type Phase = 'title' | 'playing' | 'paused' | 'perks' | 'shop' | 'over';
 
@@ -34,7 +38,38 @@ interface PendingBlast {
 }
 
 const BEST_KEY = 'scrap-siege-best';
-const KILL_COLORS: Record<EnemyKind, string> = { ghoul: '#7d8a5e', spitter: '#9fd23a', boomer: '#ff8a2a', brute: '#7a4a3a', behemoth: '#5a2b26' };
+const KILL_COLORS: Record<EnemyKind, string> = { ghoul: '#8fc07a', spitter: '#9dff3a', boomer: '#ff7a1a', brute: '#a86b4a', behemoth: '#7a4a5a' };
+const KILL_WORDS = ['POW!', 'WHAM!', 'SPLAT!', 'BONK!', 'CRUNCH!', 'THWACK!', 'KRAK!'];
+
+/**
+ * Final pass: tone map to the screen, then the comic grade (punchier colour plus
+ * halftone dots that fill in the shadows). One full-screen pass for all of it.
+ */
+const HALFTONE = {
+  uniforms: { tDiffuse: { value: null }, res: { value: new THREE.Vector2(1, 1) }, toneMappingExposure: { value: 1 } },
+  vertexShader: /* glsl */ `varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+  fragmentShader: /* glsl */ `
+    uniform sampler2D tDiffuse; uniform vec2 res; varying vec2 vUv;
+    void main(){
+      vec3 c = texture2D(tDiffuse, vUv).rgb;
+      #ifdef TONE_MAPPING
+      c = toneMapping(c);
+      #endif
+      c = linearToOutputTexel(vec4(c, 1.0)).rgb;
+      float l = dot(c, vec3(0.299, 0.587, 0.114));
+      c = mix(vec3(l), c, 1.25);
+      c = (c - 0.5) * 1.1 + 0.5;
+      vec2 p = mat2(0.7071, -0.7071, 0.7071, 0.7071) * (vUv * res) / 7.0;
+      vec2 f = fract(p) - 0.5;
+      float lum = dot(c, vec3(0.3, 0.59, 0.11));
+      float rad = clamp((0.62 - lum) * 0.95, 0.0, 0.5);
+      float dotMask = 1.0 - smoothstep(rad - 0.06, rad + 0.02, length(f));
+      c = mix(c, c * 0.55, dotMask);
+      vec2 q = vUv - 0.5;
+      c *= 1.0 - 0.25 * dot(q, q) * 2.0;
+      gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0);
+    }`,
+};
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
 function loadBest(): number {
@@ -55,13 +90,20 @@ function saveBest(wave: number): void {
 
 export class Game {
   private renderer: THREE.WebGLRenderer;
-  private camera = new THREE.PerspectiveCamera(78, 1, 0.05, 200);
+  private camera = new THREE.PerspectiveCamera(78, 1, 0.05, 400);
+  private composer: EffectComposer;
+  private worldPass: RenderPass;
+  private viewPass: RenderPass;
+  private halftone: ShaderPass;
+  private hero: THREE.Group;
+  private dizzy = new THREE.Group();
+  private wordTimes: Partial<Record<WordKind, number>> = {};
   private viewScene = new THREE.Scene();
   private viewCamera = new THREE.PerspectiveCamera(58, 1, 0.01, 10);
   private gunHolder = new THREE.Group();
-  private guns = new Map<WeaponId, { mesh: THREE.Mesh; muzzle: THREE.Vector3 }>();
-  private flash: THREE.Mesh;
-  private flashLight = new THREE.PointLight('#ffb35c', 0, 14, 2);
+  private guns = new Map<WeaponId, { mesh: THREE.Group; muzzle: THREE.Vector3 }>();
+  private flash = new THREE.Group();
+  private flashLight = new THREE.PointLight('#ffd23f', 0, 14, 2);
 
   private world!: World;
   private enemies!: EnemyManager;
@@ -121,27 +163,59 @@ export class Game {
     $('app').append(this.renderer.domElement);
     this.camera.rotation.order = 'YXZ';
 
-    // First-person gun, drawn in its own pass so it never clips into walls.
-    this.viewScene.add(new THREE.HemisphereLight('#ffe8c8', '#3a2e24', 2.2));
-    const key = new THREE.DirectionalLight('#ffd9a0', 1.8);
-    key.position.set(1, 2, 1);
+    // Post: world, then the viewmodel over a cleared depth buffer, tone map, then the comic grade.
+    const rt = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: quality.antialias ? 4 : 0 });
+    this.composer = new EffectComposer(this.renderer, rt);
+    this.worldPass = new RenderPass(new THREE.Scene(), this.camera);
+    this.viewPass = new RenderPass(this.viewScene, this.viewCamera);
+    this.viewPass.clear = false;
+    this.viewPass.clearDepth = true;
+    this.halftone = new ShaderPass(HALFTONE);
+    this.composer.addPass(this.worldPass);
+    this.composer.addPass(this.viewPass);
+    this.composer.addPass(this.halftone);
+
+    // First-person arms and gun, drawn in their own pass so they never clip into walls.
+    this.viewScene.add(new THREE.HemisphereLight('#a8e4ff', '#c0603a', 1.3));
+    const key = new THREE.DirectionalLight('#fff2d6', 2.6);
+    key.position.set(-0.8, 1.6, 1.2);
     this.viewScene.add(key, this.viewCamera);
     this.viewCamera.add(this.gunHolder);
-    const gunMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.6, metalness: 0.4 });
     for (const id of WEAPON_ORDER) {
-      const { geometry, muzzle } = gunModel(id);
-      const mesh = new THREE.Mesh(geometry, gunMat);
+      const { baked, muzzle } = gunWithArms(id);
+      const mesh = inkedMesh(baked, undefined, false);
       mesh.visible = false;
       this.gunHolder.add(mesh);
       this.guns.set(id, { mesh, muzzle });
     }
-    const flashGeo = mergeGeometries([new THREE.PlaneGeometry(0.22, 0.22), new THREE.PlaneGeometry(0.22, 0.22).rotateY(Math.PI / 2)]);
-    this.flash = new THREE.Mesh(
-      flashGeo,
-      new THREE.MeshBasicMaterial({ color: '#ffd27a', transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }),
-    );
+    // Star-burst muzzle flash with an ink rim.
+    const star = new THREE.ShapeGeometry(starShape(8, 0.05, 0.13));
+    const flat = (color: string) => new THREE.MeshBasicMaterial({ color, toneMapped: false, side: THREE.DoubleSide, depthTest: false });
+    const rim = new THREE.Mesh(star, flat(INK));
+    rim.scale.setScalar(1.18);
+    const fill = new THREE.Mesh(star, flat('#ffe23f'));
+    const core = new THREE.Mesh(star, flat('#ffffff'));
+    core.scale.setScalar(0.45);
+    rim.renderOrder = 10;
+    fill.renderOrder = 11;
+    core.renderOrder = 12;
+    this.flash.add(rim, fill, core);
     this.flash.visible = false;
     this.gunHolder.add(this.flash);
+
+    // The Scrapper, seen on the title and game-over screens.
+    this.hero = inkedMesh(heroModel());
+    this.hero.rotation.order = 'YXZ';
+    const dizzyStar = new THREE.ShapeGeometry(starShape(5, 0.035, 0.08));
+    for (let i = 0; i < 3; i++) {
+      const s = new THREE.Group();
+      const a = new THREE.Mesh(dizzyStar, flat(INK));
+      a.scale.setScalar(1.3);
+      const b = new THREE.Mesh(dizzyStar, flat('#ffd23f'));
+      b.position.z = 0.002;
+      s.add(a, b);
+      this.dizzy.add(s);
+    }
 
     this.input = new Input(this.renderer.domElement, $('stick-base'), $('stick-knob'), {
       fire: $('btn-fire'),
@@ -203,12 +277,17 @@ export class Game {
     const w = window.innerWidth;
     const h = window.innerHeight;
     this.renderer.setSize(w, h, false);
+    this.composer.setPixelRatio(this.renderer.getPixelRatio());
+    this.composer.setSize(w, h);
+    (this.halftone.uniforms.res.value as THREE.Vector2).set(w, h);
     for (const cam of [this.camera, this.viewCamera]) {
       cam.aspect = w / h;
       cam.updateProjectionMatrix();
     }
-    // Narrow portrait screens: pull the gun in so it stays visible.
-    this.gunHolder.position.set(w < h ? 0.16 : 0.26, -0.24, -0.42);
+    // Held low and to the right with both gloves in view; narrow portrait screens pull it inward.
+    this.gunHolder.position.set(w < h ? 0.13 : 0.24, -0.2, -0.6);
+    this.gunHolder.rotation.set(0.03, 0.035, -0.04);
+    this.gunHolder.scale.setScalar(0.62);
   }
 
   /** Builds a fresh scene for an arena seed, disposing the previous one. */
@@ -225,9 +304,10 @@ export class Game {
     this.seed = seed;
     const arena = generateArena(seed);
     this.world = new World(arena, this.quality);
-    this.world.scene.add(this.flashLight);
+    this.world.scene.add(this.flashLight, this.hero, this.dizzy);
+    this.worldPass.scene = this.world.scene;
     this.enemies = new EnemyManager(this.world.scene, arena.half);
-    this.effects = new Effects(this.world.scene, this.quality.particleBudget);
+    this.effects = new Effects(this.world.scene, this.quality.particleBudget, this.camera);
     this.field = new FlowField(arena.grid);
     this.host = this.makeHost();
   }
@@ -241,14 +321,15 @@ export class Game {
       hurtPlayer: (amount, fx, fz) => this.hurtPlayer(amount, fx, fz),
       explode: (x, z, radius, damage, source) => this.blasts.push({ x, z, radius, damage, source, delay: 0 }),
       slam: (x, z) => {
-        this.effects.burst(x, 0.3, z, '#6b5a45', 40, 9, 0.25);
+        this.effects.burst(x, 0.3, z, '#c98550', 40, 9, 0.25);
+        this.word(this.v.set(x, 1.6, z), 'THOOM!', 'slam');
         this.addShake(x, z, 0.9);
         this.sfx.explosion();
       },
       summon: (kind, x, z) => this.summon(kind, x, z),
       spit: () => this.sfx.spit(),
       ring: (slot, x, z, r, p) => this.effects.ring(slot, x, z, r, p),
-      splat: (x, y, z) => this.effects.burst(x, y, z, '#a8ff3a', 6, 3, 0.1),
+      splat: (x, y, z) => this.effects.burst(x, y, z, '#9dff3a', 6, 3, 0.1),
     };
   }
 
@@ -259,11 +340,17 @@ export class Game {
     this.hud.root.hidden = true;
     const best = loadBest();
     $('best').textContent = best ? `Best: wave ${best}` : '';
+    this.hero.visible = true;
+    this.hero.position.set(0, 0, 0);
+    this.hero.rotation.set(0, 0, 0);
+    this.dizzy.visible = false;
     this.hud.show('title');
   }
 
   private startRun(seed: number): void {
     this.loadArena(seed);
+    this.hero.visible = false;
+    this.dizzy.visible = false;
     this.rng = new Rng(seed ^ 0x9e3779b9);
     this.wave = 0;
     this.perks = [];
@@ -326,6 +413,11 @@ export class Game {
 
   private gameOver(): void {
     this.phase = 'over';
+    // The Scrapper lies flat on their back where they fell, seeing stars.
+    this.hero.visible = true;
+    this.hero.position.set(this.player.x, 0.3, this.player.z);
+    this.hero.rotation.set(-Math.PI / 2, this.player.yaw + Math.PI, 0.15);
+    this.dizzy.visible = true;
     this.input.enabled = false;
     this.input.reset();
     this.input.releasePointer();
@@ -351,6 +443,7 @@ export class Game {
       return [dt, dd];
     }));
     $('over-perks').textContent = this.perks.length ? `Perks: ${this.perkSummary()}` : 'No perks taken.';
+    this.hud.root.hidden = true;
     this.hud.show('over');
   }
 
@@ -592,6 +685,7 @@ export class Game {
     // Tracers start at the gun's muzzle as seen on screen.
     const gun = this.guns.get(w.id)!;
     const muzzle = gun.muzzle.clone();
+    gun.mesh.updateMatrixWorld();
     gun.mesh.localToWorld(muzzle);
     muzzle.project(this.viewCamera).unproject(this.camera);
     const muzzleWorld = o.clone().add(muzzle.sub(o).normalize().multiplyScalar(0.6));
@@ -609,9 +703,10 @@ export class Game {
     this.recoil += def.recoil;
     this.kick = Math.min(1, this.kick + 0.6 + def.recoil * 6);
     this.flashTimer = 0.05;
-    this.flash.position.copy(gun.muzzle);
+    this.flash.position.copy(gun.muzzle).add(gun.mesh.position);
+    this.flash.position.z -= 0.05;
     this.flash.rotation.z = Math.random() * Math.PI;
-    this.flash.scale.setScalar(w.id === 'shotgun' || w.id === 'railgun' ? 1.6 : 1);
+    this.flash.scale.setScalar((w.id === 'shotgun' || w.id === 'railgun' ? 1.6 : 1) * (0.85 + Math.random() * 0.3));
     if (w.id === 'railgun') this.sfx.rail();
     else this.sfx.shot(def.pitch, Math.min(1, def.recoil * 15));
     if (w.ammo <= 0) this.startReload();
@@ -650,8 +745,8 @@ export class Game {
     }
 
     const end = this.v2.copy(d).multiplyScalar(endT).add(o);
-    this.effects.tracer(muzzle, end, w.id === 'railgun' ? '#8fe8ff' : '#ffe2a0', w.id === 'railgun' ? 0.18 : 0.05);
-    if (!hitEnemy && endT < def.range) this.effects.burst(end.x, end.y, end.z, '#d9c7a5', 3, 2.5, 0.06);
+    this.effects.tracer(muzzle, end, w.id === 'railgun' ? '#5ee7ff' : '#fff36a', w.id === 'railgun' ? 0.18 : 0.05);
+    if (!hitEnemy && endT < def.range) this.effects.burst(end.x, end.y, end.z, '#fff8e7', 3, 2.5, 0.06);
   }
 
   private damageEnemy(e: Enemy, t: number, head: boolean): void {
@@ -666,9 +761,10 @@ export class Game {
     const pos = this.v.set(e.x, e.def.height * (head ? 0.9 : 0.65), e.z);
     this.popNumber(pos, dmg, head || crit);
     if (this.enemies.damage(e, dmg)) {
-      this.onKill(e);
+      this.onKill(e, head ? 'head' : 'shot');
       this.hud.hit('kill');
     } else {
+      if (head) this.word(this.v2.set(e.x, e.def.height, e.z), 'CRACK!', 'head');
       this.hud.hit(head || crit ? 'crit' : 'hit');
       this.sfx.hit(head || crit);
       this.effects.burst(pos.x, pos.y, pos.z, KILL_COLORS[e.kind], 3, 3, 0.07);
@@ -681,8 +777,23 @@ export class Game {
     this.hud.damageNumber(((p.x + 1) / 2) * window.innerWidth, ((1 - p.y) / 2) * window.innerHeight, amount, crit);
   }
 
-  private onKill(e: Enemy): void {
+  /** Pops a comic sound-effect word over a world position (big moments only). */
+  private word(pos: THREE.Vector3, text: string, kind: WordKind): void {
+    const gap: Record<WordKind, number> = { kill: 0.14, head: 0.22, boom: 0.1, slam: 0.3, boss: 0 };
+    const last = this.wordTimes[kind] ?? -9;
+    if (this.time - last < gap[kind]) return;
+    const p = pos.clone().project(this.camera);
+    if (p.z > 1 || Math.abs(p.x) > 1.05 || Math.abs(p.y) > 1.05) return;
+    this.wordTimes[kind] = this.time;
+    this.hud.comicWord(((p.x + 1) / 2) * window.innerWidth, ((1 - p.y) / 2) * window.innerHeight, text, kind);
+  }
+
+  private onKill(e: Enemy, how: 'shot' | 'head' | 'blast' = 'shot'): void {
     this.runStats.kills++;
+    const at = this.v2.set(e.x, e.def.height * 0.75, e.z);
+    if (e.kind === 'behemoth') this.word(at, 'KA-POW!!', 'boss');
+    else if (how === 'head') this.word(at, 'HEADSHOT!', 'head');
+    else if (how === 'shot') this.word(at, KILL_WORDS[Math.floor(Math.random() * KILL_WORDS.length)], 'kill');
     const value = e.def.scrap * this.stats.scrapMult * (1 + this.wave * 0.04);
     this.effects.dropScrap(e.x, e.z, value);
     this.effects.burst(e.x, e.def.height * 0.6, e.z, KILL_COLORS[e.kind], e.kind === 'behemoth' ? 60 : 16, e.kind === 'behemoth' ? 9 : 6, e.kind === 'behemoth' ? 0.3 : 0.16);
@@ -721,6 +832,7 @@ export class Game {
     });
     for (const b of ready) {
       this.effects.explosion(b.x, 0.8, b.z, b.radius);
+      this.word(this.v.set(b.x, 1.8, b.z), b.source === 'volatile' ? 'BOOM!' : 'KA-BOOM!', 'boom');
       this.sfx.explosion();
       this.addShake(b.x, b.z, b.source === 'volatile' ? 0.25 : 0.7);
       const enemyMult = b.source === 'boomer' ? 0.6 : 1;
@@ -730,7 +842,7 @@ export class Game {
         const dmg = b.damage * enemyMult * (1 - Math.max(0, d) / b.radius * 0.5);
         this.runStats.damage += Math.min(dmg, e.hp);
         this.popNumber(this.v.set(e.x, e.def.height * 0.7, e.z), dmg, false);
-        if (this.enemies.damage(e, dmg)) this.onKill(e);
+        if (this.enemies.damage(e, dmg)) this.onKill(e, 'blast');
       }
       if (b.source !== 'volatile') {
         const pd = Math.hypot(this.player.x - b.x, this.player.z - b.z);
@@ -842,19 +954,17 @@ export class Game {
     this.last = now;
     this.time += dt;
 
+    if (this.phase !== 'title' && this.phase !== 'over' && this.camera.view?.enabled) this.camera.clearViewOffset();
     if (this.phase === 'playing') this.update(dt);
-    else if (this.phase === 'title') this.orbitCamera();
+    else if (this.phase === 'title') this.heroCamera(false);
+    else if (this.phase === 'over') this.heroCamera(true);
 
     this.enemies.render(this.time);
     this.effects.update(this.phase === 'playing' ? dt : 0, this.player.x, this.player.z, this.stats.pickupRadius);
     this.updateViewmodel(dt);
 
-    this.renderer.clear();
-    this.renderer.render(this.world.scene, this.camera);
-    if (this.phase !== 'title' && this.phase !== 'over') {
-      this.renderer.clearDepth();
-      this.renderer.render(this.viewScene, this.viewCamera);
-    }
+    this.viewPass.enabled = this.phase !== 'title' && this.phase !== 'over';
+    this.composer.render(dt);
 
     this.fpsFrames++;
     this.fpsTime += dt;
@@ -866,10 +976,41 @@ export class Game {
     }
   }
 
-  private orbitCamera(): void {
-    const a = this.time * 0.08;
-    this.camera.position.set(Math.cos(a) * 22, 9, Math.sin(a) * 22);
-    this.camera.lookAt(0, 1, 0);
+  /**
+   * Frames the Scrapper beside the menu panel: standing on the title screen,
+   * knocked flat on the game-over screen. The panel sits left on wide screens
+   * and at the bottom on tall ones, so the hero goes right or up.
+   */
+  private heroCamera(down: boolean): void {
+    const W = window.innerWidth;
+    const H = window.innerHeight;
+    const wide = W >= H;
+    const h = this.hero.position;
+    const t = this.time;
+    // Shift the picture so the hero sits right of the panel (wide) or above it (tall).
+    this.camera.setViewOffset(W, H, wide ? -W * 0.2 : 0, wide ? 0 : H * 0.27, W, H);
+    if (!down) {
+      this.hero.scale.set(1, 1 + Math.sin(t * 2.2) * 0.008, 1);
+      const a = Math.sin(t * 0.25) * 0.35 + 0.25;
+      const dist = wide ? 3.4 : 4.6;
+      this.camera.position.set(h.x + Math.sin(a) * dist, 1.4, h.z + Math.cos(a) * dist);
+      this.camera.lookAt(h.x, 1.0, h.z);
+    } else {
+      this.hero.scale.set(1, 1, 1);
+      const a = t * 0.12;
+      const dist = wide ? 2.4 : 2.8;
+      this.camera.position.set(h.x + Math.sin(a) * dist, 2.4, h.z + Math.cos(a) * dist);
+      this.camera.lookAt(h.x, 0.3, h.z);
+      // Cartoon stars circling the knocked-out head.
+      const head = this.v.set(0, 1.62, 0.15).applyEuler(this.hero.rotation).add(h);
+      this.dizzy.children.forEach((s, i) => {
+        const k = t * 3 + (i / 3) * Math.PI * 2;
+        s.position.set(head.x + Math.cos(k) * 0.28, head.y + 0.22 + Math.sin(k * 2) * 0.03, head.z + Math.sin(k) * 0.28);
+        s.quaternion.copy(this.camera.quaternion);
+        s.rotateZ(t * 4 + i);
+      });
+    }
+    this.camera.updateMatrixWorld();
   }
 
   private update(dt: number): void {

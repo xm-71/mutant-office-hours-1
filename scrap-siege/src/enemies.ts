@@ -1,7 +1,8 @@
 import * as THREE from 'three';
 import { BOOMER_BLAST_RADIUS, ENEMIES, SLAM_RADIUS, SPITTER_PROJECTILE_SPEED, type EnemyDef, type EnemyKind } from './enemyDefs';
 import { pushCircleOutOfBox, raySphere, type Box, type Vec3 } from './geometry';
-import { enemyGeometry } from './models';
+import { animDepthMaterial, inkMaterial, toonMaterial, type Baked } from './toon';
+import { globModel, HEAD_POS, mutantModel } from './toonModels';
 import type { FlowField } from './navgrid';
 
 const SPAWN_TIME = 0.7;
@@ -69,11 +70,26 @@ interface Projectile {
 
 const CAPACITY: Record<EnemyKind, number> = { ghoul: 48, spitter: 16, boomer: 16, brute: 14, behemoth: 3 };
 
+/** How far each kind's legs swing (radians) at a full stride. */
+const STRIDE: Record<EnemyKind, number> = { ghoul: 0.62, spitter: 0.5, boomer: 0.55, brute: 0.42, behemoth: 0.36 };
+
+// Mutant models are baked once and reused by every arena.
+const models = {} as Record<EnemyKind, Baked>;
+let glob: Baked | null = null;
+let mats: { fill: THREE.Material; ink: THREE.Material; depth: THREE.Material; glob: THREE.Material; globInk: THREE.Material } | null = null;
+
+interface KindMeshes {
+  fill: THREE.InstancedMesh;
+  ink: THREE.InstancedMesh;
+  anim: THREE.InstancedBufferAttribute;
+}
+
 export class EnemyManager {
   readonly list: Enemy[] = [];
-  private meshes = {} as Record<EnemyKind, THREE.InstancedMesh>;
+  private meshes = {} as Record<EnemyKind, KindMeshes>;
   private projectiles: Projectile[] = [];
   private projMesh: THREE.InstancedMesh;
+  private projInk: THREE.InstancedMesh;
   private nextId = 1;
   private m = new THREE.Matrix4();
   private q = new THREE.Quaternion();
@@ -85,24 +101,43 @@ export class EnemyManager {
   private ringSlots = [false, false, false, false];
 
   constructor(scene: THREE.Scene, private half: number) {
-    const material = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.85, metalness: 0.05 });
+    mats ??= {
+      fill: toonMaterial({ anim: true }),
+      ink: inkMaterial({ anim: true }),
+      depth: animDepthMaterial(),
+      glob: toonMaterial(),
+      globInk: inkMaterial(),
+    };
     for (const kind of Object.keys(ENEMIES) as EnemyKind[]) {
-      const mesh = new THREE.InstancedMesh(enemyGeometry(kind), material, CAPACITY[kind]);
-      mesh.count = 0;
-      mesh.castShadow = true;
-      mesh.frustumCulled = false;
-      mesh.setColorAt(0, new THREE.Color(1, 1, 1));
-      this.meshes[kind] = mesh;
-      scene.add(mesh);
+      const model = (models[kind] ??= mutantModel(kind));
+      const cap = CAPACITY[kind];
+      const anim = new THREE.InstancedBufferAttribute(new Float32Array(cap * 4), 4);
+      anim.setUsage(THREE.DynamicDrawUsage);
+      model.fill.setAttribute('aAnim', anim);
+      model.ink.setAttribute('aAnim', anim);
+      const fill = new THREE.InstancedMesh(model.fill, mats.fill, cap);
+      const ink = new THREE.InstancedMesh(model.ink, mats.ink, cap);
+      // The outline shares the fill's transforms but not its hit-flash colour.
+      ink.instanceMatrix = fill.instanceMatrix;
+      fill.setColorAt(0, new THREE.Color(1, 1, 1));
+      fill.customDepthMaterial = mats.depth;
+      fill.castShadow = true;
+      for (const m of [fill, ink]) {
+        m.count = 0;
+        m.frustumCulled = false;
+        scene.add(m);
+      }
+      this.meshes[kind] = { fill, ink, anim };
     }
-    this.projMesh = new THREE.InstancedMesh(
-      new THREE.IcosahedronGeometry(0.22, 1),
-      new THREE.MeshBasicMaterial({ color: '#a8ff3a' }),
-      48,
-    );
-    this.projMesh.count = 0;
-    this.projMesh.frustumCulled = false;
-    scene.add(this.projMesh);
+    glob ??= globModel();
+    this.projMesh = new THREE.InstancedMesh(glob.fill, mats.glob, 48);
+    this.projInk = new THREE.InstancedMesh(glob.ink, mats.globInk, 48);
+    this.projInk.instanceMatrix = this.projMesh.instanceMatrix;
+    for (const m of [this.projMesh, this.projInk]) {
+      m.count = 0;
+      m.frustumCulled = false;
+      scene.add(m);
+    }
   }
 
   get aliveCount(): number {
@@ -165,8 +200,13 @@ export class EnemyManager {
       if (raySphere(o, d, c, Math.max(h / 2, r) + 0.3) > max) continue;
       let best = Infinity;
       let head = false;
-      c.y = y0 + h * 0.86;
+      const hp = HEAD_POS[e.kind];
+      c.x = e.x + Math.sin(e.yaw) * hp.fwd;
+      c.y = y0 + hp.y;
+      c.z = e.z + Math.cos(e.yaw) * hp.fwd;
       const tHead = raySphere(o, d, c, Math.max(0.17, h * 0.1));
+      c.x = e.x;
+      c.z = e.z;
       if (tHead < best) { best = tHead; head = true; }
       c.y = y0 + h * 0.6;
       const tUpper = raySphere(o, d, c, r * 1.15);
@@ -424,44 +464,58 @@ export class EnemyManager {
     }
   }
 
-  /** Writes instance matrices; call once per frame after update. */
+  /** Writes instance transforms and limb animation; call once per frame after update. */
   render(time: number): void {
     const counts = { ghoul: 0, spitter: 0, boomer: 0, brute: 0, behemoth: 0 } as Record<EnemyKind, number>;
     for (const e of this.list) {
-      const mesh = this.meshes[e.kind];
+      const km = this.meshes[e.kind];
       const i = counts[e.kind]++;
       const h = e.def.height;
       const moving = e.state === 'moving';
-      const bob = moving ? Math.abs(Math.sin(e.phase * e.speed * 1.6)) * 0.05 * h : 0;
+      const stridePhase = e.phase * e.speed * 1.6;
+      const bob = moving ? Math.abs(Math.sin(stridePhase)) * 0.05 * h : 0;
       let lean = moving ? 0.08 : 0;
-      let roll = moving ? Math.sin(e.phase * e.speed * 1.6) * 0.06 : 0;
+      let roll = moving ? Math.sin(stridePhase) * 0.05 : 0;
       let scale = 1;
-      if (e.state === 'windup') lean = -0.25 + (e.stateT / MELEE_WINDUP) * 0.7;
-      if (e.state === 'fuse') scale = 1 + (e.stateT / FUSE_TIME) * 0.35;
-      if (e.state === 'slam') {
-        lean = -0.4 * Math.min(1, e.stateT / SLAM_WINDUP);
+      let attack = 0;
+      let wobble = e.kind === 'boomer' ? Math.sin(time * 7 + e.phase) * 0.04 : 0;
+      if (e.state === 'windup') {
+        attack = Math.min(1, e.stateT / MELEE_WINDUP);
+        lean = -0.2 + attack * 0.5;
+      } else if (e.state === 'fuse') {
+        const t = e.stateT / FUSE_TIME;
+        scale = 1 + t * 0.3;
+        wobble = Math.sin(time * 34) * (0.06 + t * 0.1);
+      } else if (e.state === 'slam') {
+        attack = Math.min(1, e.stateT / SLAM_WINDUP);
+        lean = -0.4 * attack;
         roll = 0;
+      } else if (e.def.attackRange > 3 && e.cooldown > e.def.attackCooldown - 0.3 && e.kind === 'spitter') {
+        lean = -0.25; // recoil after spitting
       }
       this.e.set(lean, e.yaw, roll);
       this.q.setFromEuler(this.e);
       this.m.compose(this.v.set(e.x, this.spawnOffset(e) + bob, e.z), this.q, this.s.set(scale, scale, scale));
-      mesh.setMatrixAt(i, this.m);
+      km.fill.setMatrixAt(i, this.m);
+      km.anim.setXYZW(i, stridePhase, moving ? STRIDE[e.kind] : 0, attack, wobble);
       if (e.flash > 0) this.c.setRGB(5, 5, 5);
       else if (e.state === 'fuse' && Math.sin(time * 40) > 0) this.c.setRGB(3, 1.2, 0.6);
       else this.c.setRGB(1, 1, 1);
-      mesh.setColorAt(i, this.c);
+      km.fill.setColorAt(i, this.c);
     }
     for (const kind of Object.keys(this.meshes) as EnemyKind[]) {
-      const mesh = this.meshes[kind];
-      mesh.count = counts[kind];
-      mesh.instanceMatrix.needsUpdate = true;
-      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+      const km = this.meshes[kind];
+      km.fill.count = km.ink.count = counts[kind];
+      km.fill.instanceMatrix.needsUpdate = true;
+      km.anim.needsUpdate = true;
+      if (km.fill.instanceColor) km.fill.instanceColor.needsUpdate = true;
     }
     this.projectiles.forEach((pr, i) => {
-      this.m.makeTranslation(pr.x, pr.y, pr.z);
+      this.q.setFromAxisAngle(this.v.set(0.3, 1, 0.2).normalize(), time * 8 + i);
+      this.m.compose(this.v.set(pr.x, pr.y, pr.z), this.q, this.s.set(1, 1, 1));
       this.projMesh.setMatrixAt(i, this.m);
     });
-    this.projMesh.count = this.projectiles.length;
+    this.projMesh.count = this.projInk.count = this.projectiles.length;
     this.projMesh.instanceMatrix.needsUpdate = true;
   }
 
