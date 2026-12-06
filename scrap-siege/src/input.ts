@@ -15,6 +15,8 @@ export class Input {
   private keys = new Set<string>();
   private mouseDown = false;
   private touchFire = false;
+  /** A FIRE press that hasn't been seen by poll() yet, so a quick tap still shoots. */
+  private fireTapped = false;
   private dashQueued = false;
   private reloadQueued = false;
   private swapQueued = false;
@@ -72,6 +74,7 @@ export class Input {
     buttons.fire.addEventListener('pointerdown', (e) => {
       e.preventDefault();
       this.touchFire = true;
+      this.fireTapped = true;
       this.lookIds.set(e.pointerId, { x: e.clientX, y: e.clientY });
       buttons.fire.setPointerCapture(e.pointerId);
     });
@@ -91,6 +94,19 @@ export class Input {
     tap(buttons.dash, () => (this.dashQueued = true));
     tap(buttons.reload, () => (this.reloadQueued = true));
     tap(buttons.swap, () => (this.swapQueued = true));
+
+    // iOS Safari ignores user-scalable=no, so quick repeated taps on FIRE
+    // (or the play area) zoom the page. Cancelling the touch events stops
+    // double-tap and pinch zoom; pointer events above still fire.
+    const noZoom = (e: Event) => {
+      if (e.cancelable) e.preventDefault();
+    };
+    for (const el of [canvas, buttons.fire.parentElement!]) {
+      el.addEventListener('touchstart', noZoom, { passive: false });
+      el.addEventListener('touchend', noZoom, { passive: false });
+    }
+    document.addEventListener('gesturestart', noZoom, { passive: false });
+    document.addEventListener('dblclick', noZoom);
   }
 
   async lockPointer(): Promise<boolean> {
@@ -122,7 +138,8 @@ export class Input {
     }
     this.moveX = this.enabled ? x : 0;
     this.moveY = this.enabled ? y : 0;
-    this.firing = this.enabled && (this.mouseDown || this.touchFire);
+    this.firing = this.enabled && (this.mouseDown || this.touchFire || this.fireTapped);
+    this.fireTapped = false;
   }
 
   consumeLook(): { yaw: number; pitch: number } {
@@ -143,7 +160,7 @@ export class Input {
   reset(): void {
     this.keys.clear();
     this.mouseDown = false;
-    this.touchFire = false;
+    this.touchFire = this.fireTapped = false;
     this.stickId = null;
     this.stickBase.hidden = true;
     this.lookIds.clear();
